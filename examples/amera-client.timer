@@ -1,0 +1,11 @@
+# Run the queue flush every five minutes.
+[Unit]
+Description=amera offline queue flush every five minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=amera-client.service
+
+[Install]
+WantedBy=timers.target

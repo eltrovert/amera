@@ -1,0 +1,6 @@
+/amera
+/dist/
+*.db
+*.db-*
+.env
+/.amp/in/

@@ -1,0 +1,6 @@
+# One line per folder whose project cannot be read from Claude Code's name for it, which is the
+# folder's path with every separator turned into a dash. A hidden folder keeps a double dash.
+#
+# <Claude Code's name for the folder> <project>
+-Users-example--claude .claude
+-Users-example-Repositories-Acme-vendor-service vendor-service

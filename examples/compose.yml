@@ -1,0 +1,24 @@
+# The amera server in Docker. Copy this along with an .env file holding AMERA_LLM_KEY, then:
+#   docker compose up -d
+# The database lives in the amera-data volume. Back that up; see deploy.md.
+services:
+  amera:
+    image: amera:latest
+    build: ..
+    container_name: amera
+    restart: unless-stopped
+    ports:
+      # Loopback only. Publish it to your private network (Tailscale, a reverse proxy) yourself.
+      - "127.0.0.1:8377:8377"
+    volumes:
+      - amera-data:/data
+    environment:
+      # Any OpenAI-compatible API that answers /chat/completions.
+      - AMERA_LLM_URL=https://generativelanguage.googleapis.com/v1beta/openai
+      - AMERA_LLM_MODEL=gemini-4-hydrogen
+      - AMERA_LLM_KEY=${AMERA_LLM_KEY}
+      # Git owners or project globs labelled work. A label to filter by, never a permission.
+      - AMERA_WORK=
+
+volumes:
+  amera-data:

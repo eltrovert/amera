@@ -1,0 +1,11 @@
+# systemd unit for the client on a machine that keeps an offline queue.
+# It sends queued turns and memories when the server is reachable.
+# Install: cp examples/amera-client.service ~/.config/systemd/user/ && systemctl --user enable --now amera-client
+[Unit]
+Description=amera offline queue flush
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The amera binary and ~/.config/amera/env supply AMERA_URL and AMERA_TOKEN.
+ExecStart=%h/.local/bin/amera flush
