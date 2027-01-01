@@ -32,6 +32,8 @@ type Turn struct {
 	// OneOff is set by a tool that starts a session on its own, such as a test or a scheduled job,
 	// so its summary stays out of what a new session is shown.
 	OneOff bool `json:"oneoff,omitempty"`
+	// Author is "person" when the harness says a person typed the prompt, and empty when it cannot tell.
+	Author string `json:"author,omitempty"`
 }
 
 type ToolCall struct {
@@ -64,7 +66,7 @@ func (j *Job) Session() string { return j.Turn.Harness + ":" + j.Turn.SessionID 
 
 // Scrub removes secrets from every text field of t.
 func (t Turn) Scrub() Turn {
-	for _, field := range []*string{&t.Harness, &t.SessionID, &t.Project, &t.Owner, &t.Prompt, &t.Reply, &t.At} {
+	for _, field := range []*string{&t.Harness, &t.SessionID, &t.Project, &t.Owner, &t.Prompt, &t.Reply, &t.At, &t.Author} {
 		*field = scrub.Text(*field)
 	}
 	calls := make([]ToolCall, len(t.ToolCalls))
@@ -152,7 +154,8 @@ func (s *Store) SessionSummary(key string) (Summary, error) {
 }
 
 // Complete writes the memories and summary of a job and removes its turn, all or nothing.
-func (s *Store) Complete(job *Job, sum Summary, memories []Memory) error {
+// offered are the ids of the lessons the model was shown, the only ones a correction may repeat.
+func (s *Store) Complete(job *Job, sum Summary, memories []Memory, corrections []Correction, offered []int64) error {
 	for _, field := range []*string{&sum.Request, &sum.Investigated, &sum.Learned, &sum.Completed, &sum.NextSteps, &sum.Notes} {
 		*field = scrub.Text(*field)
 	}
@@ -164,14 +167,14 @@ func (s *Store) Complete(job *Job, sum Summary, memories []Memory) error {
 	t := job.Turn
 	var session int64
 	err = tx.QueryRow(`insert into sessions
-		(key, project, harness, machine, started_at, updated_at, request, investigated, learned, completed, next_steps, notes, oneoff)
-		values (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		(key, project, harness, machine, started_at, updated_at, request, investigated, learned, completed, next_steps, notes, oneoff, owner)
+		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		on conflict(key) do update set updated_at = excluded.updated_at, request = excluded.request,
 			investigated = excluded.investigated, learned = excluded.learned, completed = excluded.completed,
-			next_steps = excluded.next_steps, notes = excluded.notes, oneoff = excluded.oneoff
+			next_steps = excluded.next_steps, notes = excluded.notes, oneoff = excluded.oneoff, owner = excluded.owner
 		returning id`,
 		job.Session(), t.Project, t.Harness, job.Machine, t.At, t.At,
-		sum.Request, sum.Investigated, sum.Learned, sum.Completed, sum.NextSteps, sum.Notes, t.OneOff).Scan(&session)
+		sum.Request, sum.Investigated, sum.Learned, sum.Completed, sum.NextSteps, sum.Notes, t.OneOff, t.Owner).Scan(&session)
 	if err != nil {
 		return err
 	}
@@ -179,6 +182,9 @@ func (s *Store) Complete(job *Job, sum Summary, memories []Memory) error {
 		if _, _, err := insert(tx, m, &session); err != nil {
 			return err
 		}
+	}
+	if err := learn(tx, job, corrections, offered); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`insert or ignore into turns_done (uid, done_at) select uid, ? from turns where id = ?`, stamp(time.Now()), job.ID); err != nil {
 		return err

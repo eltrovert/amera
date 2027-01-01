@@ -2,7 +2,7 @@
 
 Agentic Memory Engine & Retrieval Architecture: one memory shared by every machine and coding tool you use, over MCP or a CLI.
 
-One Go binary is both server and client. The server keeps everything in one SQLite file that only it opens. Every machine sees every memory, work and personal. `area` is a label to filter by and never a permission.
+One Go binary is both server and client. The server keeps everything in one SQLite file that only it opens. Every machine can read every memory, work and personal. A search covers one company unless it asks for all, which prevents accidents and is not a permission. `area` is a label to filter by.
 
 amera is for one person with several machines. Each tool on each machine reads and writes the same server, so a memory saved on one is found on the others, and the server keeps working when a machine is off.
 
@@ -63,6 +63,7 @@ docker run -d --name amera -p 127.0.0.1:8377:8377 -v amera-data:/data -e AMERA_L
 | `AMERA_LLM_MODEL` | `gemini-4-hydrogen` | model that turns a session turn into memories |
 | `AMERA_LLM_KEY` or `AMERA_LLM_KEY_FILE` | | API key; without one, turns wait in the queue |
 | `AMERA_WORK` | | comma-separated git owners or project globs labelled `work`, such as `acme,shop-api*` |
+| `AMERA_PERSONAL` | | comma-separated git owners that are yours; their memories are found from every company |
 | `AMERA_NOTE_PLACEMENT` | | a file that says which project the notes of a folder go to; see [Import](#import) |
 
 Every route except `/healthz` needs `Authorization: Bearer <token>`. `amera token add <machine>` on the server prints a new token once and stores only its SHA-256. `amera token revoke <machine>` and `amera token list` manage them. The token names the machine, so a client cannot write as another one.
@@ -70,18 +71,21 @@ Every route except `/healthz` needs `Authorization: Bearer <token>`. `amera toke
 | Route | Purpose |
 | --- | --- |
 | `POST /v1/turns` | queue one finished agent turn; answers `202 {"queued":true}`, also for a `uid` already seen |
-| `GET /v1/context?project=&q=&limit=` | plain text to inject at the start of a turn; empty when nothing fits |
-| `POST /v1/memories` | store one memory; answers `{"id":1,"created":true}` |
-| `GET /v1/memories?q=&project=&area=&type=&limit=` | search |
+| `GET /v1/context?project=&owner=&q=&limit=&lessons=1` | plain text to inject at the start of a turn; empty when nothing fits; `lessons=1` puts the [lessons](#lessons) first |
+| `POST /v1/memories` | store one memory; answers `{"id":1,"created":true}`. `replaces` names one older memory of the same project that it makes outdated |
+| `GET /v1/memories?q=&project=&owner=&area=&type=&limit=` | search; with `owner`, also an empty one, only memories of that owner, of `AMERA_PERSONAL` and without an owner |
+| `GET /v1/lessons?project=&owner=` | lessons that could apply there; every lesson without either |
 | `GET /v1/memories/{id}` | one memory in full |
 | `/mcp` | streamable HTTP MCP, stateless: `memory_search`, `memory_get`, `memory_timeline`, `memory_store` |
 | `GET /healthz` | `{"ok":true,"memories":0,"queued":0,"dead":0}`; no auth |
 
-No route deletes. `amera hide <id>` on the server hides a memory from search and context, and `amera hide --undo <id>` brings it back.
+No route deletes. `amera hide <id>` on the server hides a memory from search and context, and `amera hide --undo <id>` brings it back. It also brings back a memory that another one replaced; until then that one can only be read by its id.
+
+`amera owner <git owner> <project glob>` on the server names the owner of stored memories that have none, as in `amera owner acme 'shop-*'`. Memories from before owners were stored have none, so every company's search finds them until you run it.
 
 `amera oneoff <text>` on the server flags the stored sessions whose request contains the text as one-off runs, so what a new session is shown no longer starts with them. It never removes the flag.
 
-A turn is JSON. `oneoff` is true for a run that no person asked for, a test or a scheduled job. It is kept and searched like any other, but its session summary is left out of what a new session is shown:
+A turn is JSON. `author` is `person` when the tool knows that a person typed the prompt, and is left out otherwise. `oneoff` is true for a run that no person asked for, a test or a scheduled job. It is kept and searched like any other, but its session summary is left out of what a new session is shown:
 
 ```json
 {
@@ -91,6 +95,7 @@ A turn is JSON. `oneoff` is true for a run that no person asked for, a test or a
   "project": "shop-api",
   "owner": "acme",
   "prompt": "...",
+  "author": "person",
   "tool_calls": [{ "tool": "Bash", "input": "...", "status": "done", "output": "..." }],
   "files_read": ["a.go"],
   "files_modified": ["b.go"],
@@ -101,16 +106,35 @@ A turn is JSON. `oneoff` is true for a run that no person asked for, a test or a
 
 Secrets are scrubbed before anything touches the disk. Raw prompts never become memories: a turn is deleted once the model has turned it into zero to five memories and an updated session summary. After 5 failed attempts it is kept for 14 days and counted as `dead`. `amera retry-dead` queues dead turns again.
 
+## Lessons
+
+A lesson is a rule you taught an agent by correcting it, with your own words as proof. The model that reads each turn looks for corrections, and the server keeps one only when the quoted words are in your prompt. One-off runs teach nothing.
+
+A lesson starts as `proposed`. It becomes `active` after two separate sessions with a prompt that a person typed, or at once when you ask for it to be remembered. Only Claude Code says who typed a prompt, so lessons from other tools stay proposed until you approve them.
+
+An active lesson applies to one project, one company (the git owner) or everywhere. It starts with its project, and only these commands on the server change that, so an agent with a token cannot:
+
+```bash
+amera lesson approve 12                     # make it active where it was taught
+amera lesson approve --scope everywhere 12  # or project, company
+amera lesson retire --by 15 12              # stop showing it; 15 replaces it
+amera lesson enforce 12 "pre-push hook"     # a check does the work now, so stop showing it
+amera lesson add --scope company --owner acme "Open pull requests against develop."
+```
+
+A new session is shown at most 12 lessons in 1,500 characters, project lessons first. `amera lessons` on any machine lists those that could apply in the current folder, and `amera lessons --all` lists every one.
+
 ## Client
 
 The client reads `AMERA_URL` and `AMERA_TOKEN` (or `AMERA_TOKEN_FILE`), and falls back to `~/.config/amera/env`, which holds the same `KEY=value` lines.
 
 | Command | Purpose |
 | --- | --- |
-| `amera search [--project P] [--area A] [--limit N] [--json] <words>` | search all memories |
+| `amera search [--all] [--project P] [--area A] [--limit N] [--json] <words>` | search the memories of this folder's company and your personal ones; `--all` searches every company |
 | `amera get <id>` | one memory in full |
-| `amera store [--project P] [--type T] [--title T] <text>` | save a memory; reads stdin when the text is `-` |
-| `amera context [--project P] [query]` | text to inject at session start |
+| `amera store [--project P] [--type T] [--title T] [--replaces ID] <text>` | save a memory; reads stdin when the text is `-` |
+| `amera context [--project P] [--lessons] [query]` | text to inject; without a query, as at session start, it includes lessons |
+| `amera lessons [--all] [--json]` | list lessons |
 | `amera hook claude-code`, `codex`, `json` | end-of-turn hooks; read what the tool passes them |
 | `amera mcp` | stdio MCP bridge, for tools that cannot reach a remote server |
 | `amera flush` | send what the offline queue holds |
@@ -173,7 +197,7 @@ mkdir -p ~/.config/amp/plugins
 cp plugins/amp/amera.ts ~/.config/amp/plugins/
 ```
 
-The plugin finds the `amera` binary on `PATH` or at `~/.local/bin/amera`, or wherever `AMERA_BIN` points. It adds matching memories at the start of a turn, sends the finished turn, and offers `amera_search`, `amera_get` and `amera_store`.
+The plugin finds the `amera` binary on `PATH` or at `~/.local/bin/amera`, or wherever `AMERA_BIN` points. It adds lessons at the first turn of a thread and matching memories at every turn, sends the finished turn, and offers `amera_search`, `amera_get` and `amera_store`.
 
 ### Any MCP client
 

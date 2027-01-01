@@ -12,7 +12,9 @@ import (
 
 type searchArgs struct {
 	Query   string `json:"query" jsonschema:"words to look for: names, error messages, file paths, topics"`
-	Project string `json:"project,omitempty" jsonschema:"git repository or folder name; omit to search every project"`
+	Project string `json:"project,omitempty" jsonschema:"git repository or folder name; omit to search every project of the company"`
+	Owner   string `json:"owner,omitempty" jsonschema:"git owner of the repository you work in, from its origin URL; names the company to search"`
+	All     bool   `json:"all_companies,omitempty" jsonschema:"search every company; only when the user asks for it"`
 	Area    string `json:"area,omitempty" jsonschema:"work, personal or unknown"`
 	Type    string `json:"type,omitempty" jsonschema:"bugfix, change, decision, discovery, feature, refactor or review"`
 	Limit   int    `json:"limit,omitempty" jsonschema:"default 10, at most 50"`
@@ -52,6 +54,8 @@ type storeArgs struct {
 	Project string   `json:"project,omitempty" jsonschema:"git repository or folder name this is about"`
 	Owner   string   `json:"owner,omitempty" jsonschema:"git owner of the repository"`
 	Facts   []string `json:"facts,omitempty" jsonschema:"concrete names, values, paths, versions or commands"`
+	// Within one project only, and the old memory can be restored.
+	Replaces int64 `json:"replaces,omitempty" jsonschema:"id of the one memory of the same project that this makes outdated"`
 }
 
 func hitsOf(found []store.Memory) []hit {
@@ -85,12 +89,13 @@ func (s *server) mcpServer(machine string, cache *mcp.SchemaCache) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "memory_search",
 		Description: "Search memories of earlier coding sessions. Use before investigating a bug, making a design decision, " +
-			"or when the user refers to past work. Returns ids and snippets; call memory_get for the full text.",
+			"or when the user refers to past work. Returns ids and snippets; call memory_get for the full text. " +
+			"Finds memories of the company named by owner, personal ones and those without an owner.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in searchArgs) (*mcp.CallToolResult, hits, error) {
 		if strings.TrimSpace(in.Query) == "" {
 			return nil, hits{}, errors.New("query is required")
 		}
-		found, err := s.store.Search(store.Query{Text: in.Query, Project: in.Project, Area: in.Area, Type: in.Type, Limit: in.Limit})
+		found, err := s.store.Search(store.Query{Text: in.Query, Project: in.Project, Area: in.Area, Type: in.Type, Limit: in.Limit, Owner: in.Owner, OneCompany: !in.All})
 		return nil, hits{hitsOf(found)}, s.toolError(err)
 	})
 	mcp.AddTool(srv, &mcp.Tool{
@@ -120,10 +125,10 @@ func (s *server) mcpServer(machine string, cache *mcp.SchemaCache) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "memory_store",
 		Description: "Save one durable memory for future sessions. Use for a decision and its reason, a root cause, a gotcha, " +
-			"or when the user asks you to remember something. Never store secrets, tokens, API keys, passwords or credentials.",
+			"or when the user asks you to remember something. Set replaces when it corrects a memory that is now wrong. Never store secrets, tokens, API keys, passwords or credentials.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in storeArgs) (*mcp.CallToolResult, stored, error) {
 		out, err := s.remember(machine, "mcp", remember{
-			Project: in.Project, Owner: in.Owner, Type: in.Type, Title: in.Title, Narrative: in.Text, Facts: in.Facts,
+			Project: in.Project, Owner: in.Owner, Type: in.Type, Title: in.Title, Narrative: in.Text, Facts: in.Facts, Replaces: in.Replaces,
 		})
 		return nil, out, s.toolError(err)
 	})
@@ -132,8 +137,7 @@ func (s *server) mcpServer(machine string, cache *mcp.SchemaCache) *mcp.Server {
 
 // toolError keeps internal details out of what the model sees.
 func (s *server) toolError(err error) error {
-	var bad invalid
-	if err == nil || errors.As(err, &bad) || errors.Is(err, store.ErrNotFound) {
+	if err == nil || callerFault(err) || errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	s.log.Error("tool failed", "err", err)
