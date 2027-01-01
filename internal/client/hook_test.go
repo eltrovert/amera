@@ -71,11 +71,12 @@ func TestClaudeCodeOneOffIsMarkedOnlyWhenAProgramAsked(t *testing.T) {
 	for _, tc := range []struct {
 		name, m string
 		want    bool
+		author  string
 	}{
-		{"typed by a person", `"entrypoint":"cli","promptSource":"typed"`, false},
-		{"older transcript without the fields", ``, false},
-		{"two of three markers", `"entrypoint":"sdk-cli","promptSource":"sdk"`, false},
-		{"run by a program", `"entrypoint":"sdk-cli","promptSource":"sdk","turnOrigin":"sdk"`, true},
+		{"typed by a person", `"entrypoint":"cli","promptSource":"typed"`, false, "person"},
+		{"older transcript without the fields", ``, false, ""},
+		{"two of three markers", `"entrypoint":"sdk-cli","promptSource":"sdk"`, false, ""},
+		{"run by a program", `"entrypoint":"sdk-cli","promptSource":"sdk","turnOrigin":"sdk"`, true, ""},
 	} {
 		row := `{"type":"user","uuid":"p2"MARKERS,"message":{"content":"add a retry cap"}}`
 		if tc.m != "" {
@@ -94,8 +95,8 @@ func TestClaudeCodeOneOffIsMarkedOnlyWhenAProgramAsked(t *testing.T) {
 		if err != nil || turn == nil {
 			t.Fatalf("%s: %v %v", tc.name, turn, err)
 		}
-		if turn.Prompt != "add a retry cap" || turn.OneOff != tc.want {
-			t.Errorf("%s: prompt %q, OneOff %v, want %v", tc.name, turn.Prompt, turn.OneOff, tc.want)
+		if turn.Prompt != "add a retry cap" || turn.OneOff != tc.want || turn.Author != tc.author {
+			t.Errorf("%s: prompt %q, OneOff %v, want %v, Author %q, want %q", tc.name, turn.Prompt, turn.OneOff, tc.want, turn.Author, tc.author)
 		}
 	}
 }

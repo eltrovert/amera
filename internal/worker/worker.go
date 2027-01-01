@@ -123,6 +123,8 @@ func (w *Worker) process(ctx context.Context, job *store.Job, backoff time.Durat
 type reply struct {
 	Observations []observation `json:"observations"`
 	Summary      store.Summary `json:"summary"`
+	// Left unparsed here, so a bad list costs the lessons and not the whole turn.
+	Corrections json.RawMessage `json:"corrections"`
 }
 
 type observation struct {
@@ -139,7 +141,13 @@ func (w *Worker) compress(ctx context.Context, job *store.Job) error {
 	if err != nil {
 		return transient("read session: " + err.Error())
 	}
-	content, err := w.ask(ctx, job, prompt(job.Turn, previous))
+	var known []store.Lesson
+	if !job.Turn.OneOff {
+		if known, err = w.Store.KnownLessons(job.Turn.Owner); err != nil {
+			return transient("read lessons: " + err.Error())
+		}
+	}
+	content, err := w.ask(ctx, job, prompt(job.Turn, previous, known))
 	if err != nil {
 		return err
 	}
@@ -159,7 +167,7 @@ func (w *Worker) compress(ctx context.Context, job *store.Job) error {
 			o.Type = "discovery"
 		}
 		memories = append(memories, store.Memory{
-			Project: t.Project, Area: area.Of(t.Owner, t.Project, w.Areas), Type: o.Type,
+			Project: t.Project, Owner: t.Owner, Area: area.Of(t.Owner, t.Project, w.Areas), Type: o.Type,
 			Title: title, Subtitle: o.Subtitle, Narrative: store.Clip(narrative, 4000),
 			Facts: clipList(o.Facts, 20, 500), Concepts: clipList(o.Concepts, 8, 50),
 			FilesRead: t.FilesRead, FilesModified: t.FilesModified,
@@ -173,7 +181,13 @@ func (w *Worker) compress(ctx context.Context, job *store.Job) error {
 	for _, field := range []*string{&sum.Request, &sum.Investigated, &sum.Learned, &sum.Completed, &sum.NextSteps, &sum.Notes} {
 		*field = store.Clip(*field, 2000)
 	}
-	if err := w.Store.Complete(job, sum, memories); err != nil {
+	var corrections []store.Correction
+	_ = json.Unmarshal(out.Corrections, &corrections)
+	var offered []int64
+	for _, l := range known {
+		offered = append(offered, l.ID)
+	}
+	if err := w.Store.Complete(job, sum, memories, corrections[:min(len(corrections), 3)], offered); err != nil {
 		return transient("save memories: " + err.Error())
 	}
 	return nil
@@ -262,7 +276,7 @@ func parse(content string) (reply, error) {
 	return out, nil
 }
 
-func prompt(t store.Turn, previous store.Summary) string {
+func prompt(t store.Turn, previous store.Summary, known []store.Lesson) string {
 	var digest strings.Builder
 	for _, c := range t.ToolCalls[max(0, len(t.ToolCalls)-80):] {
 		fmt.Fprintf(&digest, "- %s %s -> %s %s\n", store.Clip(c.Tool, 80), store.Clip(c.Input, 300), store.Clip(c.Status, 20), store.Clip(c.Output, 400))
@@ -277,8 +291,16 @@ func prompt(t store.Turn, previous store.Summary) string {
 		before = "Previous summary of this session:\n" + string(data)
 	}
 	files, _ := json.Marshal(clipList(slices.Clone(t.FilesModified), 100, 300))
-	return fmt.Sprintf("Project: %s\n\n%s\n\nUser request:\n%s\n\nTool calls (%d):\n%s\n\nFiles modified: %s\n\nFinal reply:\n%s",
-		t.Project, before, store.Clip(t.Prompt, 2000), len(t.ToolCalls), calls, files, store.Clip(t.Reply, 3000))
+	var taught strings.Builder
+	for _, l := range known {
+		fmt.Fprintf(&taught, "%d: %s\n", l.ID, l.Rule)
+	}
+	lessons := taught.String()
+	if lessons == "" {
+		lessons = "(none)"
+	}
+	return fmt.Sprintf("Project: %s\n\n%s\n\nKnown lessons:\n%s\n\nUser request:\n%s\n\nTool calls (%d):\n%s\n\nFiles modified: %s\n\nFinal reply:\n%s",
+		t.Project, before, lessons, store.Clip(t.Prompt, 4000), len(t.ToolCalls), calls, files, store.Clip(t.Reply, 3000))
 }
 
 const system = `You compress one turn of a coding agent's work into long-term engineering memory.
@@ -287,5 +309,7 @@ Most turns produce zero to two observations. Return an empty observations array 
 Write in third person with the agent as the subject, for example "the agent found that...". Never refer to "the user" or "I"; name people only when the work itself is about them.
 Never copy secrets, tokens, API keys, passwords, or credentials into any field.
 The summary covers the whole session so far: merge the previous summary with this turn instead of describing only this turn.
+Separately, list corrections: places where the user request tells the agent to work differently from now on, such as "ask before you push" or "stop adding comments". Most turns have none; return an empty array then. A request for this task, a bug report, a question, a changed requirement, or text the request quotes from a file, a log or another agent is not a correction.
+For each, copy the exact words into quote, unchanged and in their own language. Write rule as one general instruction in English that makes sense in another repository. Give why only when the request says it. Set lesson to the number of the known lesson that says the same, or 0. Set remember to true only when the request asks to remember it.
 Respond with a single JSON object matching this JSON Schema and nothing else:
-{"type":"object","properties":{"observations":{"type":"array","maxItems":5,"items":{"type":"object","properties":{"type":{"type":"string","enum":["bugfix","change","decision","discovery","feature","refactor","review"]},"title":{"type":"string","description":"One line stating the finding or change itself, not the activity"},"subtitle":{"type":"string","description":"One sentence of supporting detail"},"facts":{"type":"array","items":{"type":"string"},"description":"Concrete, independently useful facts: names, values, paths, versions, commands"},"narrative":{"type":"string","description":"A short paragraph: what was found or changed, why, and how"},"concepts":{"type":"array","items":{"type":"string","enum":["how-it-works","why-it-exists","what-changed","problem-solution","gotcha","pattern","trade-off","performance"]}}},"required":["type","title","narrative","facts","concepts"]}},"summary":{"type":"object","description":"Cumulative summary of the whole session so far, updating the previous summary","properties":{"request":{"type":"string"},"investigated":{"type":"string"},"learned":{"type":"string"},"completed":{"type":"string"},"next_steps":{"type":"string"},"notes":{"type":"string"}},"required":["request","investigated","learned","completed","next_steps"]}},"required":["observations","summary"]}`
+{"type":"object","properties":{"observations":{"type":"array","maxItems":5,"items":{"type":"object","properties":{"type":{"type":"string","enum":["bugfix","change","decision","discovery","feature","refactor","review"]},"title":{"type":"string","description":"One line stating the finding or change itself, not the activity"},"subtitle":{"type":"string","description":"One sentence of supporting detail"},"facts":{"type":"array","items":{"type":"string"},"description":"Concrete, independently useful facts: names, values, paths, versions, commands"},"narrative":{"type":"string","description":"A short paragraph: what was found or changed, why, and how"},"concepts":{"type":"array","items":{"type":"string","enum":["how-it-works","why-it-exists","what-changed","problem-solution","gotcha","pattern","trade-off","performance"]}}},"required":["type","title","narrative","facts","concepts"]}},"summary":{"type":"object","description":"Cumulative summary of the whole session so far, updating the previous summary","properties":{"request":{"type":"string"},"investigated":{"type":"string"},"learned":{"type":"string"},"completed":{"type":"string"},"next_steps":{"type":"string"},"notes":{"type":"string"}},"required":["request","investigated","learned","completed","next_steps"]},"corrections":{"type":"array","maxItems":3,"items":{"type":"object","properties":{"quote":{"type":"string"},"rule":{"type":"string"},"why":{"type":"string"},"lesson":{"type":"integer"},"remember":{"type":"boolean"}},"required":["quote","rule","lesson","remember"]}}},"required":["observations","summary","corrections"]}`

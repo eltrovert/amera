@@ -3,6 +3,8 @@ create table if not exists sessions (
   -- '<harness>:<session id from the harness>', so two harnesses cannot collide.
   key text not null unique,
   project text not null,
+  -- Git owner of the project, which names its company; empty when unknown.
+  owner text not null default '' collate nocase,
   harness text not null,
   machine text not null,
   started_at text not null,
@@ -22,6 +24,7 @@ create table if not exists memories (
   id integer primary key,
   session_id integer references sessions(id),
   project text not null,
+  owner text not null default '' collate nocase,
   area text not null default 'unknown' check (area in ('work', 'personal', 'unknown')),
   type text not null check (type in ('bugfix', 'change', 'decision', 'discovery', 'feature', 'refactor', 'review')),
   title text not null,
@@ -39,7 +42,9 @@ create table if not exists memories (
   -- sha256 of project, title and narrative; storing the same memory twice is a no-op.
   content_hash text not null unique,
   -- Hidden from search and context, never deleted, so a bad agent cannot erase history.
-  hidden_at text
+  hidden_at text,
+  -- The memory that took its place. Left out of search and context, still readable by id.
+  replaced_by integer
 );
 create index if not exists memories_project on memories(project, created_at desc);
 create index if not exists memories_created on memories(created_at desc);
@@ -81,6 +86,36 @@ create table if not exists turns (
 create table if not exists turns_done (
   uid text primary key,
   done_at text not null
+);
+
+-- Rules taught by a correction.
+create table if not exists lessons (
+  id integer primary key,
+  rule text not null,
+  why text not null default '',
+  scope text not null default 'project' check (scope in ('project', 'company', 'everywhere')),
+  project text not null,
+  owner text not null default '' collate nocase,
+  status text not null default 'proposed' check (status in ('proposed', 'active', 'retired')),
+  replaced_by integer references lessons(id),
+  -- The lint rule, test or hook that now enforces it.
+  enforced_by text not null default '',
+  created_at text not null
+);
+
+-- One row per session in which a lesson came up, with the words that taught it.
+create table if not exists lesson_cases (
+  id integer primary key,
+  lesson_id integer not null references lessons(id),
+  session_key text not null,
+  project text not null,
+  quote text not null,
+  harness text not null,
+  machine text not null,
+  -- 1 when the harness says a person typed the prompt.
+  person integer not null default 0,
+  at text not null,
+  unique (lesson_id, session_key)
 );
 
 create table if not exists tokens (

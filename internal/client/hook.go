@@ -263,6 +263,9 @@ func lastTurn(r io.Reader, cwd string) (promptID string, t store.Turn, err error
 				if !results && !l.Meta && !l.Compacted && said != "" && !strings.HasPrefix(said, "[Request interrupted") &&
 					!strings.HasPrefix(said, "<local-command-") {
 					promptID, t = l.UUID, store.Turn{Prompt: said}
+					if l.PromptSource == "typed" {
+						t.Author = store.PersonAuthor
+					}
 					oneOff = l.Entrypoint == "sdk-cli" && l.PromptSource == "sdk" && l.TurnOrigin == "sdk"
 					replyID, reply, paths, calls = "", nil, nil, map[string]int{}
 				}

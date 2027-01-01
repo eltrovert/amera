@@ -18,13 +18,18 @@ import (
 // stamp has a fixed width, so stored times sort as text; import writes the same format.
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrOtherProject = errors.New("a memory can only replace one of its own project")
+	ErrSameMemory   = errors.New("the new text is the same as a memory that is already stored")
+)
 
 var Types = []string{"bugfix", "change", "decision", "discovery", "feature", "refactor", "review"}
 
 type Memory struct {
 	ID            int64    `json:"id"`
 	Project       string   `json:"project"`
+	Owner         string   `json:"owner"`
 	Area          string   `json:"area"`
 	Type          string   `json:"type"`
 	Title         string   `json:"title"`
@@ -38,12 +43,16 @@ type Memory struct {
 	Machine       string   `json:"machine"`
 	Model         string   `json:"model"`
 	CreatedAt     string   `json:"created_at"`
+	ReplacedBy    int64    `json:"replaced_by,omitempty"`
 }
 
 // Query filters a search. Empty fields match everything; an empty Text lists the newest.
 type Query struct {
 	Text, Project, Area, Type string
 	Limit                     int
+	// OneCompany keeps only memories of Owner, of the personal owners and of no known owner.
+	Owner      string
+	OneCompany bool
 }
 
 // Clip cuts s to at most n runes.
@@ -103,11 +112,11 @@ func insert(tx *sql.Tx, m Memory, session *int64) (int64, bool, error) {
 
 	var id int64
 	err := tx.QueryRow(`insert into memories
-		(session_id, project, area, type, title, subtitle, narrative, facts, concepts, files_read, files_modified,
+		(session_id, project, owner, area, type, title, subtitle, narrative, facts, concepts, files_read, files_modified,
 		 harness, machine, model, created_at, content_hash)
-		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		on conflict(content_hash) do nothing returning id`,
-		session, m.Project, m.Area, m.Type, m.Title, m.Subtitle, m.Narrative,
+		session, m.Project, scrub.Text(m.Owner), m.Area, m.Type, m.Title, m.Subtitle, m.Narrative,
 		encodeList(m.Facts), encodeList(m.Concepts), encodeList(m.FilesRead), encodeList(m.FilesModified),
 		scrub.Text(m.Harness), m.Machine, scrub.Text(m.Model), m.CreatedAt, hash).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -116,8 +125,8 @@ func insert(tx *sql.Tx, m Memory, session *int64) (int64, bool, error) {
 	return id, err == nil, err
 }
 
-const memoryColumns = `m.id, m.project, m.area, m.type, m.title, m.subtitle, m.narrative, m.facts, m.concepts,
-	m.files_read, m.files_modified, m.harness, m.machine, m.model, m.created_at`
+const memoryColumns = `m.id, m.project, m.owner, m.area, m.type, m.title, m.subtitle, m.narrative, m.facts, m.concepts,
+	m.files_read, m.files_modified, m.harness, m.machine, m.model, m.created_at, coalesce(m.replaced_by, 0)`
 
 func (s *Store) memories(rest string, args ...any) ([]Memory, error) {
 	rows, err := s.DB.Query(`select `+memoryColumns+` `+rest, args...)
@@ -129,8 +138,8 @@ func (s *Store) memories(rest string, args ...any) ([]Memory, error) {
 	for rows.Next() {
 		var m Memory
 		var lists [4]string
-		if err := rows.Scan(&m.ID, &m.Project, &m.Area, &m.Type, &m.Title, &m.Subtitle, &m.Narrative,
-			&lists[0], &lists[1], &lists[2], &lists[3], &m.Harness, &m.Machine, &m.Model, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Project, &m.Owner, &m.Area, &m.Type, &m.Title, &m.Subtitle, &m.Narrative,
+			&lists[0], &lists[1], &lists[2], &lists[3], &m.Harness, &m.Machine, &m.Model, &m.CreatedAt, &m.ReplacedBy); err != nil {
 			return nil, err
 		}
 		for i, dst := range []*[]string{&m.Facts, &m.Concepts, &m.FilesRead, &m.FilesModified} {
@@ -144,6 +153,8 @@ func (s *Store) memories(rest string, args ...any) ([]Memory, error) {
 	return out, rows.Err()
 }
 
+const visible = `m.hidden_at is null and m.replaced_by is null`
+
 // Search ranks by FTS and falls back to a substring match when FTS finds nothing.
 func (s *Store) Search(q Query) ([]Memory, error) {
 	limit := q.Limit
@@ -151,8 +162,10 @@ func (s *Store) Search(q Query) ([]Memory, error) {
 		limit = 10
 	}
 	limit = min(limit, 50)
-	const filter = `m.hidden_at is null and (? = '' or m.project = ?) and (? = '' or m.area = ?) and (? = '' or m.type = ?)`
-	args := []any{q.Project, q.Project, q.Area, q.Area, q.Type, q.Type}
+	const filter = visible + ` and (? = '' or m.project = ?) and (? = '' or m.area = ?) and (? = '' or m.type = ?)
+		and (not ? or m.owner = '' or m.owner in (select value from json_each(?)))`
+	owners, _ := json.Marshal(append([]string{q.Owner}, s.Personal...))
+	args := []any{q.Project, q.Project, q.Area, q.Area, q.Type, q.Type, q.OneCompany, string(owners)}
 	text := strings.TrimSpace(q.Text)
 	if text == "" {
 		return s.memories(`from memories m where `+filter+` order by m.created_at desc, m.id desc limit ?`, append(args, limit)...)
@@ -240,13 +253,13 @@ func (s *Store) Timeline(id int64, before, after int) ([]Memory, error) {
 		return nil, ErrNotFound
 	}
 	a := anchor[0]
-	older, err := s.memories(`from memories m where m.hidden_at is null and m.project = ? and (m.created_at, m.id) < (?, ?)
-		order by m.created_at desc, m.id desc limit ?`, a.Project, a.CreatedAt, a.ID, max(0, min(before, 20)))
+	older, err := s.memories(`from memories m where `+visible+` and m.project = ? and m.owner = ? and (m.created_at, m.id) < (?, ?)
+		order by m.created_at desc, m.id desc limit ?`, a.Project, a.Owner, a.CreatedAt, a.ID, max(0, min(before, 20)))
 	if err != nil {
 		return nil, err
 	}
-	newer, err := s.memories(`from memories m where m.hidden_at is null and m.project = ? and (m.created_at, m.id) > (?, ?)
-		order by m.created_at, m.id limit ?`, a.Project, a.CreatedAt, a.ID, max(0, min(after, 20)))
+	newer, err := s.memories(`from memories m where `+visible+` and m.project = ? and m.owner = ? and (m.created_at, m.id) > (?, ?)
+		order by m.created_at, m.id limit ?`, a.Project, a.Owner, a.CreatedAt, a.ID, max(0, min(after, 20)))
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +269,22 @@ func (s *Store) Timeline(id int64, before, after int) ([]Memory, error) {
 
 const contextMax = 2000
 
-// Context is the plain text injected into an agent's prompt; empty when nothing fits.
-func (s *Store) Context(project, q string, limit int) (string, error) {
+// Context is the plain text injected into an agent's prompt; empty when nothing fits. Lessons come
+// first when asked for, with a limit of their own. ownerKnown is false for a client that does not
+// send the owner; it gets the project's memories whatever their owner.
+func (s *Store) Context(project, owner string, ownerKnown bool, q string, limit int, withLessons bool) (string, error) {
+	var taught string
+	if withLessons {
+		var err error
+		if taught, err = s.lessonText(project, owner); err != nil {
+			return "", err
+		}
+	}
+	memories, err := s.memoryText(project, owner, ownerKnown, q, limit)
+	return taught + memories, err
+}
+
+func (s *Store) memoryText(project, owner string, ownerKnown bool, q string, limit int) (string, error) {
 	if project == "" {
 		return "", nil
 	}
@@ -268,7 +295,7 @@ func (s *Store) Context(project, q string, limit int) (string, error) {
 	if strings.TrimSpace(q) != "" && ftsQuery(q, false) == "" {
 		return "", nil
 	}
-	found, err := s.Search(Query{Text: q, Project: project, Limit: limit})
+	found, err := s.Search(Query{Text: q, Project: project, Limit: limit, Owner: owner, OneCompany: ownerKnown})
 	if err != nil {
 		return "", err
 	}
@@ -277,9 +304,9 @@ func (s *Store) Context(project, q string, limit int) (string, error) {
 		// A summary may restate a hidden memory of its session, so such a session is left out.
 		// So is a one-off run, a test or a scheduled job, which has nothing to tell a new session.
 		rows, err := s.DB.Query(`select request, completed, next_steps, updated_at from sessions s
-			where project = ? and request != '' and oneoff = 0
+			where project = ? and (not ? or owner in ('', ?)) and request != '' and oneoff = 0
 			and not exists (select 1 from memories m where m.session_id = s.id and m.hidden_at is not null)
-			order by updated_at desc limit 2`, project)
+			order by updated_at desc limit 2`, project, ownerKnown, owner)
 		if err != nil {
 			return "", err
 		}
@@ -311,11 +338,12 @@ func (s *Store) Context(project, q string, limit int) (string, error) {
 	return Clip("Memory from earlier sessions on "+project+":\n"+b.String(), contextMax), nil
 }
 
-// Hide keeps a memory out of search, context and timeline; undo brings it back.
+// Hide keeps a memory out of search, context and timeline; undo brings it back, also when
+// another memory had replaced it.
 func (s *Store) Hide(id int64, undo bool) error {
 	query, args := `update memories set hidden_at = coalesce(hidden_at, ?) where id = ?`, []any{stamp(time.Now()), id}
 	if undo {
-		query, args = `update memories set hidden_at = null where id = ?`, []any{id}
+		query, args = `update memories set hidden_at = null, replaced_by = null where id = ?`, []any{id}
 	}
 	res, err := s.DB.Exec(query, args...)
 	if err != nil {
@@ -325,6 +353,63 @@ func (s *Store) Hide(id int64, undo bool) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// Replace inserts m and puts it in the place of one older memory of the same project. Nothing is
+// deleted: the old one stays readable by id and Hide with undo restores it.
+func (s *Store) Replace(m Memory, old int64) (id int64, created bool, err error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	var project, owner string
+	var replacedBy int64
+	err = tx.QueryRow(`select project, owner, coalesce(replaced_by, 0) from memories where id = ? and hidden_at is null`, old).
+		Scan(&project, &owner, &replacedBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, ErrNotFound
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if project != scrub.Text(m.Project) || owner != "" && m.Owner != "" && !strings.EqualFold(owner, m.Owner) {
+		return 0, false, ErrOtherProject
+	}
+	if id, created, err = insert(tx, m, nil); err != nil {
+		return 0, false, err
+	}
+	// A client that got no answer sends the same write again.
+	if replacedBy == id {
+		return id, false, nil
+	}
+	if replacedBy != 0 {
+		return 0, false, ErrNotFound
+	}
+	// The new text may already be stored, and may itself be hidden or replaced.
+	var live bool
+	if err := tx.QueryRow(`select `+visible+` from memories m where id = ?`, id).Scan(&live); err != nil {
+		return 0, false, err
+	}
+	if id == old || !live {
+		return 0, false, ErrSameMemory
+	}
+	if _, err := tx.Exec(`update memories set replaced_by = ? where id = ?`, id, old); err != nil {
+		return 0, false, err
+	}
+	return id, created, tx.Commit()
+}
+
+// SetOwner names the git owner of stored memories and sessions that have none. project is a glob.
+func (s *Store) SetOwner(owner, project string) (int64, error) {
+	var n int64
+	for _, table := range []string{"sessions", "memories"} {
+		var err error
+		if n, err = s.affected(`update `+table+` set owner = ? where owner = '' and lower(project) glob lower(?)`, owner, project); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
 }
 
 func (s *Store) Counts() (memories, queued, dead int, err error) {

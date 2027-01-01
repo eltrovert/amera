@@ -37,8 +37,9 @@ var version = "dev"
 
 const usage = `usage: amera <command>
 
-client: search, get, store, context, hook, mcp, flush, version
-server: serve, token add|revoke|list, hide [--undo] <id>, oneoff <text>, retry-dead, import`
+client: search, get, store, context, lessons, hook, mcp, flush, version
+server: serve, token add|revoke|list, hide [--undo] <id>, oneoff <text>, retry-dead, import,
+        lesson add|approve|retire|enforce, owner <git owner> <project glob>`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -52,7 +53,7 @@ func main() {
 	switch command {
 	case "serve":
 		err = serve(ctx)
-	case "token", "hide", "oneoff", "retry-dead":
+	case "token", "hide", "oneoff", "retry-dead", "lesson", "owner":
 		err = admin(command, args)
 	case "import":
 		err = importer.Run(args, os.Stdout)
@@ -64,6 +65,8 @@ func main() {
 		err = remember(ctx, args)
 	case "context":
 		err = contextText(ctx, args)
+	case "lessons":
+		err = lessons(ctx, args)
 	case "hook":
 		hook(ctx, args)
 	case "mcp":
@@ -98,13 +101,17 @@ func serve(ctx context.Context) error {
 		}
 		key = strings.TrimSpace(string(data))
 	}
-	areas := strings.FieldsFunc(os.Getenv("AMERA_WORK"), func(r rune) bool { return r == ',' || r == ' ' })
+	list := func(key string) []string {
+		return strings.FieldsFunc(os.Getenv(key), func(r rune) bool { return r == ',' || r == ' ' })
+	}
+	areas := list("AMERA_WORK")
 
 	st, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+	st.Personal = list("AMERA_PERSONAL")
 	listener, err := net.Listen("tcp", cmp.Or(os.Getenv("AMERA_LISTEN"), "127.0.0.1:8377"))
 	if err != nil {
 		return err
@@ -158,6 +165,14 @@ func admin(command string, args []string) error {
 			fmt.Printf("flagged %d sessions as one-off\n", n)
 		}
 		return err
+	case command == "lesson" && len(args) > 0:
+		return lesson(st, args[0], args[1:])
+	case command == "owner" && len(args) == 2 && args[0] != "" && args[1] != "":
+		n, err := st.SetOwner(args[0], args[1])
+		if err == nil {
+			fmt.Printf("named the owner of %d memories\n", n)
+		}
+		return err
 	case command == "hide":
 		flags := flag.NewFlagSet("hide", flag.ExitOnError)
 		undo := flags.Bool("undo", false, "show the memory again")
@@ -189,6 +204,50 @@ func admin(command string, args []string) error {
 	return errors.New(usage)
 }
 
+const lessonUsage = `usage: amera lesson add [--scope S] [--project P] [--owner O] [--why W] [--quote Q] <rule>
+       amera lesson approve [--scope project|company|everywhere] <id>
+       amera lesson retire [--by <id>] <id>
+       amera lesson enforce <id> <check>, or "" to show the lesson again`
+
+// lesson runs on the server only, so that no agent with a token can widen or approve a lesson.
+func lesson(st *store.Store, action string, args []string) error {
+	flags := flag.NewFlagSet("lesson "+action, flag.ExitOnError)
+	var l store.Lesson
+	var by int64
+	switch action {
+	case "add":
+		flags.StringVar(&l.Scope, "scope", "project", strings.Join(store.Scopes, ", "))
+		flags.StringVar(&l.Project, "project", "", "git repository or folder name")
+		flags.StringVar(&l.Owner, "owner", "", "git owner, which names the company")
+		flags.StringVar(&l.Why, "why", "", "the reason")
+		flags.StringVar(&l.Quote, "quote", "", "the words that taught it")
+	case "approve":
+		flags.StringVar(&l.Scope, "scope", "", strings.Join(store.Scopes, ", ")+"; keeps the current one when empty")
+	case "retire":
+		flags.Int64Var(&by, "by", 0, "the lesson that replaces it")
+	}
+	_ = flags.Parse(args)
+	if action == "add" && flags.NArg() > 0 {
+		l.Rule = strings.Join(flags.Args(), " ")
+		id, err := st.AddLesson(l)
+		if err == nil {
+			fmt.Printf("added lesson %d\n", id)
+		}
+		return err
+	}
+	id, err := strconv.ParseInt(flags.Arg(0), 10, 64)
+	switch {
+	case err != nil:
+	case action == "approve" && flags.NArg() == 1:
+		return st.ApproveLesson(id, l.Scope)
+	case action == "retire" && flags.NArg() == 1:
+		return st.RetireLesson(id, by)
+	case action == "enforce" && flags.NArg() == 2:
+		return st.EnforceLesson(id, flags.Arg(1))
+	}
+	return errors.New(lessonUsage)
+}
+
 // afterSuccess sends what the offline queue holds, briefly: the caller is waiting.
 func afterSuccess(ctx context.Context, c *client.Client) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -210,6 +269,7 @@ func read(ctx context.Context, path string) (*client.Client, []byte, error) {
 func search(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("search", flag.ExitOnError)
 	project := flags.String("project", "", "only this project")
+	all := flags.Bool("all", false, "search every company, not only that of this folder and your personal projects")
 	area := flags.String("area", "", "work, personal or unknown")
 	limit := flags.Int("limit", 10, "at most 50")
 	asJSON := flags.Bool("json", false, "print JSON")
@@ -218,17 +278,24 @@ func search(ctx context.Context, args []string) error {
 		return errors.New("usage: amera search [flags] <words>")
 	}
 	q := url.Values{"q": {strings.Join(flags.Args(), " ")}, "project": {*project}, "area": {*area}, "limit": {strconv.Itoa(*limit)}}
+	if !*all {
+		_, owner := client.Project("")
+		q.Set("owner", owner)
+	}
 	c, data, err := read(ctx, client.MemoriesPath+"?"+q.Encode())
 	if err != nil {
 		return err
 	}
+	var out struct{ Results []store.Memory }
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	if len(out.Results) == 0 && !*all {
+		fmt.Fprintln(os.Stderr, "amera: nothing found for this company; --all searches every company")
+	}
 	if *asJSON {
 		os.Stdout.Write(data)
 	} else {
-		var out struct{ Results []store.Memory }
-		if err := json.Unmarshal(data, &out); err != nil {
-			return err
-		}
 		for _, m := range out.Results {
 			fmt.Printf("#%d %s [%s] %s: %s\n    %s\n", m.ID, store.Clip(m.CreatedAt, 10), m.Type, m.Project, m.Title,
 				store.Clip(strings.Join(strings.Fields(m.Narrative), " "), 200))
@@ -277,17 +344,62 @@ func get(ctx context.Context, args []string) error {
 func contextText(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("context", flag.ExitOnError)
 	project := flags.String("project", "", "defaults to the project of this folder")
+	taught := flags.Bool("lessons", false, "show lessons too; they always come without a query")
 	_ = flags.Parse(args)
-	if *project == "" {
-		*project, _ = client.Project("")
+	here, owner := client.Project("")
+	q := url.Values{"project": {cmp.Or(*project, here)}, "q": {strings.Join(flags.Args(), " ")}}
+	// The owner of this folder says nothing about another project.
+	if *project == "" || *project == here {
+		q.Set("owner", owner)
 	}
-	q := url.Values{"project": {*project}, "q": {strings.Join(flags.Args(), " ")}}
+	if *taught || flags.NArg() == 0 {
+		q.Set("lessons", "1")
+	}
 	c, data, err := read(ctx, "/v1/context?"+q.Encode())
 	if err != nil {
 		return err
 	}
 	if len(data) > 0 {
 		fmt.Println(strings.TrimRight(string(data), "\n"))
+	}
+	afterSuccess(ctx, c)
+	return nil
+}
+
+func lessons(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("lessons", flag.ExitOnError)
+	all := flags.Bool("all", false, "every lesson, not only those that could apply in this folder")
+	asJSON := flags.Bool("json", false, "print JSON")
+	_ = flags.Parse(args)
+	q := url.Values{}
+	if !*all {
+		project, owner := client.Project("")
+		q = url.Values{"project": {project}, "owner": {owner}}
+	}
+	c, data, err := read(ctx, "/v1/lessons?"+q.Encode())
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		os.Stdout.Write(data)
+	} else {
+		var out struct{ Lessons []store.Lesson }
+		if err := json.Unmarshal(data, &out); err != nil {
+			return err
+		}
+		for _, l := range out.Lessons {
+			where := map[string]string{"project": strings.TrimLeft(l.Owner+"/"+l.Project, "/"), "company": l.Owner, "everywhere": "everywhere"}[l.Scope]
+			fmt.Printf("#%d [%s] %s\n    applies to: %s | seen: %d sessions, last %s\n", l.ID, l.Status, l.Rule, where, l.Sessions, store.Clip(l.LastSeen, 10))
+			if l.Quote != "" {
+				fmt.Printf("    your words: %q\n", l.Quote)
+			}
+			if l.EnforcedBy != "" {
+				fmt.Println("    checked by: " + l.EnforcedBy)
+			}
+			if l.ReplacedBy != 0 {
+				fmt.Printf("    replaced by: #%d\n", l.ReplacedBy)
+			}
+		}
 	}
 	afterSuccess(ctx, c)
 	return nil
@@ -320,6 +432,7 @@ func remember(ctx context.Context, args []string) error {
 	project := flags.String("project", "", "defaults to the project of this folder")
 	kind := flags.String("type", "", strings.Join(store.Types, ", "))
 	title := flags.String("title", "", "defaults to the first line")
+	replaces := flags.Int64("replaces", 0, "id of the memory of the same project that this makes outdated")
 	_ = flags.Parse(args)
 	text := strings.Join(flags.Args(), " ")
 	if text == "-" {
@@ -341,9 +454,9 @@ func remember(ctx context.Context, args []string) error {
 		owner = ""
 	}
 	// Scrubbed here too: the offline queue is on disk.
-	reply, err := send(ctx, client.MemoriesPath, map[string]string{
+	reply, err := send(ctx, client.MemoriesPath, map[string]any{
 		"uid": rand.Text(), "harness": "cli", "project": cmp.Or(*project, here), "owner": owner,
-		"type": *kind, "title": scrub.Text(*title), "narrative": scrub.Text(text),
+		"type": *kind, "title": scrub.Text(*title), "narrative": scrub.Text(text), "replaces": *replaces,
 	})
 	if err != nil || reply == nil {
 		return err

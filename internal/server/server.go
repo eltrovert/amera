@@ -40,6 +40,7 @@ type remember struct {
 	Concepts      []string `json:"concepts"`
 	FilesRead     []string `json:"files_read"`
 	FilesModified []string `json:"files_modified"`
+	Replaces      int64    `json:"replaces"`
 }
 
 type stored struct {
@@ -62,6 +63,7 @@ func New(st *store.Store, areas []string, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/memories", s.create)
 	mux.HandleFunc("GET /v1/memories", s.search)
 	mux.HandleFunc("GET /v1/memories/{id}", s.get)
+	mux.HandleFunc("GET /v1/lessons", s.lessons)
 	mux.Handle("/mcp", s.mcpHandler())
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeError(w, http.StatusNotFound, "not found") })
 
@@ -98,11 +100,15 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func (s *server) fail(w http.ResponseWriter, err error) {
+func callerFault(err error) bool {
 	var bad invalid
+	return errors.As(err, &bad) || errors.Is(err, store.ErrOtherProject) || errors.Is(err, store.ErrSameMemory)
+}
+
+func (s *server) fail(w http.ResponseWriter, err error) {
 	switch {
-	case errors.As(err, &bad):
-		writeError(w, http.StatusBadRequest, bad.Error())
+	case callerFault(err):
+		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 	default:
@@ -158,7 +164,7 @@ func (s *server) context(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	text, err := s.store.Context(q.Get("project"), q.Get("q"), limit)
+	text, err := s.store.Context(q.Get("project"), q.Get("owner"), q.Has("owner"), q.Get("q"), limit, q.Get("lessons") == "1")
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -193,12 +199,17 @@ func (s *server) remember(machine, harness string, in remember) (stored, error) 
 	if in.Harness != "" {
 		harness = in.Harness
 	}
-	id, created, err := s.store.Insert(store.Memory{
-		Project: in.Project, Area: area.Of(in.Owner, in.Project, s.areas), Type: in.Type,
+	m := store.Memory{
+		Project: in.Project, Owner: in.Owner, Area: area.Of(in.Owner, in.Project, s.areas), Type: in.Type,
 		Title: strings.TrimSpace(in.Title), Subtitle: in.Subtitle, Narrative: in.Narrative,
 		Facts: in.Facts, Concepts: in.Concepts, FilesRead: in.FilesRead, FilesModified: in.FilesModified,
 		Harness: harness, Machine: machine,
-	})
+	}
+	if in.Replaces != 0 {
+		id, created, err := s.store.Replace(m, in.Replaces)
+		return stored{id, created}, err
+	}
+	id, created, err := s.store.Insert(m)
 	return stored{id, created}, err
 }
 
@@ -221,12 +232,25 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	found, err := s.store.Search(store.Query{Text: q.Get("q"), Project: q.Get("project"), Area: q.Get("area"), Type: q.Get("type"), Limit: limit})
+	found, err := s.store.Search(store.Query{
+		Text: q.Get("q"), Project: q.Get("project"), Area: q.Get("area"), Type: q.Get("type"), Limit: limit,
+		Owner: q.Get("owner"), OneCompany: q.Has("owner"),
+	})
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": found})
+}
+
+func (s *server) lessons(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	found, err := s.store.Lessons(q.Get("project"), q.Get("owner"))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lessons": found})
 }
 
 func (s *server) get(w http.ResponseWriter, r *http.Request) {

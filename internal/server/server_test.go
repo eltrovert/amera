@@ -416,7 +416,7 @@ func TestCompleteIsAtomic(t *testing.T) {
 	}
 	good := store.Memory{Title: "a", Narrative: "a", Type: "bugfix"}
 	bad := store.Memory{Title: "b", Narrative: "b", Type: "not-a-type"}
-	if err := e.st.Complete(job, store.Summary{Request: "r"}, []store.Memory{good, bad}); err == nil {
+	if err := e.st.Complete(job, store.Summary{Request: "r"}, []store.Memory{good, bad}, nil, nil); err == nil {
 		t.Fatal("the schema accepted a bad type")
 	}
 	memories, queued, _ := e.health()
@@ -457,4 +457,185 @@ func TestSecretsNeverReachDisk(t *testing.T) {
 	e.work(m, &logs)
 	e.until("the turn", func() bool { memories, queued, _ := e.health(); return memories == 3 && queued == 0 })
 	onDisk()
+}
+
+// say sends one turn that the model answers with one correction, and waits until it is stored.
+func (e *env) say(uid, project, owner, extra string) {
+	e.t.Helper()
+	e.ok("POST", "/v1/turns", fmt.Sprintf(`{"uid":%q,"harness":"claude-code","session_id":%q,"project":%q,"owner":%q,
+		"prompt":"Fix the tests.\nAlways ask me BEFORE every push, please.","reply":"ok"%s}`, uid, uid, project, owner, extra))
+	e.until(uid, func() bool { _, queued, _ := e.health(); return queued == 0 })
+}
+
+func correction(quote, rule string, remember bool) func(int) (int, string) {
+	return func(int) (int, string) {
+		out, _ := json.Marshal(map[string]any{"observations": []any{}, "summary": map[string]string{"request": "r"},
+			"corrections": []any{map[string]any{"quote": quote, "rule": rule, "lesson": 0, "remember": remember}}})
+		return 200, string(out)
+	}
+}
+
+const typed = `,"author":"person"`
+
+func TestLessonStaysWhereItWasApproved(t *testing.T) {
+	e := newEnv(t)
+	e.work(newModel(t, correction("ask me before every push", "Ask before every push.", false)), io.Discard)
+	shown := func() string {
+		var in []string
+		for _, at := range []string{"project=shop-api&owner=acme", "project=billing&owner=ACME", "project=globex-app&owner=globex", "project=notes&owner="} {
+			if strings.Contains(e.ok("GET", "/v1/context?lessons=1&q=anything&"+at, ""), "Ask before every push.") {
+				in = append(in, strings.TrimPrefix(strings.Split(at, "&")[0], "project="))
+			}
+		}
+		return strings.Join(in, " ")
+	}
+	e.say("s1", "shop-api", "acme", typed)
+	if got := shown(); got != "" {
+		t.Errorf("shown after one session in: %s", got)
+	}
+	e.say("s2", "shop-api", "acme", typed)
+	if got := shown(); got != "shop-api" {
+		t.Errorf("active after two sessions, shown in: %q", got)
+	}
+	for _, step := range []struct{ scope, want string }{
+		{"company", "shop-api billing"}, {"everywhere", "shop-api billing globex-app notes"}, {"project", "shop-api"},
+	} {
+		if err := e.st.ApproveLesson(1, step.scope); err != nil {
+			t.Fatal(err)
+		}
+		if got := shown(); got != step.want {
+			t.Errorf("approved for %s, shown in %q, want %q", step.scope, got, step.want)
+		}
+	}
+	if out := e.ok("GET", "/v1/context?project=shop-api&owner=acme", ""); strings.Contains(out, "every push") {
+		t.Errorf("lessons shown without being asked for: %s", out)
+	}
+	if err := e.st.EnforceLesson(1, "pre-push hook"); err != nil {
+		t.Fatal(err)
+	}
+	if got := shown(); got != "" {
+		t.Errorf("an enforced lesson is still shown in %s", got)
+	}
+}
+
+func TestLessonNeedsProof(t *testing.T) {
+	const quote = "ask me before every push"
+	for _, tc := range []struct {
+		name, quote, extra string
+		remember           bool
+		sessions           []string
+		want               string
+	}{
+		{"invented quote", "never push to main", typed, true, []string{"s1", "s2"}, ""},
+		{"too short to prove anything", "ask me", typed, true, []string{"s1"}, ""},
+		{"scheduled run", quote, typed + `,"oneoff":true`, true, []string{"s1", "s2"}, ""},
+		{"asked to remember", quote, typed, true, []string{"s1"}, "active"},
+		{"sender unknown", quote, "", true, []string{"s1", "s2", "s3"}, "proposed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.work(newModel(t, correction(tc.quote, "Ask before every push.", tc.remember)), io.Discard)
+			for _, uid := range tc.sessions {
+				e.say(uid, "shop-api", "acme", tc.extra)
+			}
+			found, err := e.st.Lessons("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if len(found) != 0 {
+					t.Errorf("stored %+v", found)
+				}
+				return
+			}
+			if len(found) != 1 || found[0].Status != tc.want || found[0].Sessions != len(tc.sessions) {
+				t.Errorf("want one %s lesson of %d sessions, got %+v", tc.want, len(tc.sessions), found)
+			}
+		})
+	}
+}
+
+func TestOneSessionCountsOnce(t *testing.T) {
+	e := newEnv(t)
+	m := newModel(t, correction("ask me before every push", "Ask before every push.", false))
+	e.work(m, io.Discard)
+	for i := range 3 {
+		e.say("s1", "shop-api", "acme", fmt.Sprintf(`,"author":"person","uid":"turn-%d"`, i))
+	}
+	found, err := e.st.Lessons("", "")
+	if err != nil || len(found) != 1 || found[0].Status != "proposed" || found[0].Sessions != 1 || m.calls.Load() != 3 {
+		t.Errorf("%+v %v after %d turns", found, err, m.calls.Load())
+	}
+}
+
+func TestBadCorrectionsDoNotCostTheTurn(t *testing.T) {
+	e := newEnv(t)
+	e.work(newModel(t, func(int) (int, string) {
+		return 200, `{"observations":[{"type":"bugfix","title":"a","narrative":"kept"}],"summary":{"request":"r"},"corrections":"none"}`
+	}), io.Discard)
+	e.say("s1", "p", "acme", typed)
+	if memories, _, dead := e.health(); memories != 1 || dead != 0 {
+		t.Errorf("%d memories, %d dead", memories, dead)
+	}
+}
+
+func TestSearchStaysInTheCompany(t *testing.T) {
+	e := newEnv(t)
+	e.st.Personal = []string{"me"}
+	for _, owner := range []string{"acme", "globex", "me", ""} {
+		e.ok("POST", "/v1/memories", fmt.Sprintf(`{"project":"p-%[1]s","owner":%[1]q,"narrative":"retries of %[1]s"}`, owner))
+	}
+	for query, want := range map[string]int{"q=retries&owner=Acme": 3, "q=etrie&owner=acme": 3, "q=retries&owner=": 2, "q=retries": 4} {
+		found := e.found(query)
+		if len(found) != want {
+			t.Errorf("%s: %d results, want %d", query, len(found), want)
+		}
+		for _, m := range found {
+			if m.Owner == "globex" && query != "q=retries" {
+				t.Errorf("%s found a memory of another company", query)
+			}
+		}
+	}
+	if out, _ := e.mcp("memory_search", map[string]any{"query": "retries", "owner": "acme"}); strings.Contains(out, "globex") || !strings.Contains(out, "p-acme") {
+		t.Errorf("mcp: %s", out)
+	}
+	if out, _ := e.mcp("memory_search", map[string]any{"query": "retries", "all_companies": true}); !strings.Contains(out, "globex") {
+		t.Errorf("mcp, all companies: %s", out)
+	}
+}
+
+func TestReplace(t *testing.T) {
+	e := newEnv(t)
+	e.ok("POST", "/v1/memories", `{"project":"p","owner":"acme","narrative":"PRs target main"}`)
+	e.ok("POST", "/v1/memories", `{"project":"other","owner":"acme","narrative":"unrelated"}`)
+	newer := `{"project":"p","owner":"acme","narrative":"PRs target develop","replaces":1}`
+	for _, body := range []string{
+		`{"project":"other","owner":"acme","narrative":"x","replaces":1}`,
+		`{"project":"p","owner":"globex","narrative":"x","replaces":1}`,
+		`{"project":"p","owner":"acme","narrative":"PRs target main","replaces":1}`,
+	} {
+		if status, out := e.do("POST", "/v1/memories", e.token, body); status != 400 {
+			t.Errorf("%s: %d %s", body, status, out)
+		}
+	}
+	if memories, _, _ := e.health(); memories != 2 {
+		t.Errorf("a refused write left %d memories", memories)
+	}
+	// Sent twice, as a client does that got no answer.
+	first, second := e.ok("POST", "/v1/memories", newer), e.ok("POST", "/v1/memories", newer)
+	if !strings.Contains(first, `"created":true`) || !strings.Contains(second, `"created":false`) {
+		t.Errorf("%s / %s", first, second)
+	}
+	if got := e.found("q=target"); len(got) != 1 || got[0].Narrative != "PRs target develop" {
+		t.Errorf("%+v", got)
+	}
+	if out := e.ok("GET", "/v1/memories/1", ""); !strings.Contains(out, "PRs target main") {
+		t.Errorf("the old memory must stay readable: %s", out)
+	}
+	if err := e.st.Hide(1, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.found("q=target"); len(got) != 2 {
+		t.Errorf("undo did not restore it: %+v", got)
+	}
 }

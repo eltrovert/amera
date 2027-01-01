@@ -67,6 +67,8 @@ function run(bin: string, args: string[], opts: { cwd?: string; timeout: number;
 export default async function (amp: PluginAPI) {
   // Found once: a missing binary must not cost a check on every turn.
   let bin: string | null | undefined;
+  // agent.start fires on every turn, but lessons are needed once per thread.
+  const taught = new Set<string>();
 
   const find = (): string | null => {
     if (bin !== undefined) return bin;
@@ -135,7 +137,9 @@ export default async function (amp: PluginAPI) {
       const message = typeof event.message === 'string' ? event.message.trim() : '';
       if (!b || !dir || message.length < 8) return {};
       // No --project: with cwd set, the CLI picks the same project `amera hook json` would.
-      const out = await own(b, ['context', '--', message.slice(0, 300)], { cwd: dir, timeout: 4000 });
+      const first = !taught.has(event.thread.id);
+      const out = await own(b, ['context', ...(first ? ['--lessons'] : []), '--', message.slice(0, 300)], { cwd: dir, timeout: 4000 });
+      taught.add(event.thread.id);
       if (!out) return {};
       return { message: { content: out, display: false } };
     } catch (err) {
@@ -204,20 +208,22 @@ export default async function (amp: PluginAPI) {
   amp.registerTool({
     name: 'amera_search',
     description:
-      "Search the memory shared by all of the owner's machines and tools (work and personal). Never put secrets in a memory.",
+      "Search the memory shared by all of the owner's machines and tools. Finds memories of this repository's company and personal ones. Never put secrets in a memory.",
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Words to search for' },
         limit: { type: 'number', description: 'At most this many results (default 5)' },
-        project: { type: 'string', description: 'Only this project, e.g. "shop-api". Omit to search everything.' },
+        project: { type: 'string', description: 'Only this project, e.g. "shop-api". Omit to search every project of this company.' },
+        all_companies: { type: 'boolean', description: 'Search every company. Only when the user asks for it.' },
       },
       required: ['query'],
     },
-    execute: async (input: { query: string; limit?: number; project?: string }, ctx) => {
+    execute: async (input: { query: string; limit?: number; project?: string; all_companies?: boolean }, ctx) => {
       const b = find();
       if (!b) throw new Error('amera binary not found');
       const args = ['search', '--json', '--limit', String(input.limit ?? 5)];
+      if (input.all_companies) args.push('--all');
       if (input.project?.trim()) args.push('--project', input.project.trim());
       args.push('--', input.query);
       return (await own(b, args, { cwd: cwd(ctx), timeout: 10000 })) || 'No memories matched.';
@@ -249,18 +255,19 @@ export default async function (amp: PluginAPI) {
         content: { type: 'string', description: 'The memory to keep: a finding, decision, change or gotcha' },
         metadata: {
           type: 'object',
-          description: 'Optional: project (defaults to this folder\'s project), type (bugfix|change|decision|discovery|feature|refactor|review), title',
+          description: 'Optional: project (defaults to this folder\'s project), type (bugfix|change|decision|discovery|feature|refactor|review), title, replaces (id of the one memory of the same project that this makes outdated)',
         },
       },
       required: ['content'],
     },
-    execute: async (input: { content: string; metadata?: { project?: string; type?: string; title?: string } }, ctx) => {
+    execute: async (input: { content: string; metadata?: { project?: string; type?: string; title?: string; replaces?: number } }, ctx) => {
       const b = find();
       if (!b) throw new Error('amera binary not found');
       const args = ['store'];
       if (input.metadata?.project?.trim()) args.push('--project', input.metadata.project.trim());
       if (input.metadata?.type?.trim()) args.push('--type', input.metadata.type.trim());
       if (input.metadata?.title?.trim()) args.push('--title', input.metadata.title.trim());
+      if (input.metadata?.replaces) args.push('--replaces', String(input.metadata.replaces));
       args.push('-');
       // The text goes on stdin, so no length limit and no shell quoting.
       return (await own(b, args, { cwd: cwd(ctx), timeout: 10000, input: input.content })) || 'Saved on this machine; amera sends it when the server can be reached.';
