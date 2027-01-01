@@ -85,7 +85,7 @@ No route deletes. `amera hide <id>` on the server hides a memory from search and
 
 `amera oneoff <text>` on the server flags the stored sessions whose request contains the text as one-off runs, so what a new session is shown no longer starts with them. It never removes the flag.
 
-A turn is JSON. `author` is `person` when the tool knows that a person typed the prompt, and is left out otherwise. `oneoff` is true for a run that no person asked for, a test or a scheduled job. It is kept and searched like any other, but its session summary is left out of what a new session is shown:
+A turn is JSON. `author` is `person` when the tool knows that a person typed the prompt, `agent` when it knows that another agent sent it, and is left out otherwise. `oneoff` is true for a run that no person asked for, a test or a scheduled job. It is kept and searched like any other, but its session summary is left out of what a new session is shown:
 
 ```json
 {
@@ -108,7 +108,7 @@ Secrets are scrubbed before anything touches the disk. Raw prompts never become 
 
 ## Lessons
 
-A lesson is a rule you taught an agent by correcting it, with your own words as proof. The model that reads each turn looks for corrections, and the server keeps one only when the quoted words are in your prompt. One-off runs teach nothing.
+A lesson is a rule you taught an agent by correcting it, with your own words as proof. The model that reads each turn looks for corrections, and the server keeps one only when the quoted words are in your prompt. One-off runs and messages from another Amp thread teach nothing.
 
 A lesson starts as `proposed`. It becomes `active` after two separate sessions with a prompt that a person typed, or at once when you ask for it to be remembered. Only Claude Code says who typed a prompt, so lessons from other tools stay proposed until you approve them.
 

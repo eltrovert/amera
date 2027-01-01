@@ -15,8 +15,11 @@ import (
 // Scopes say where a lesson applies. Only the server's own commands set a scope wider than project.
 var Scopes = []string{"project", "company", "everywhere"}
 
-// PersonAuthor is Turn.Author for a prompt that the harness says a person typed.
-const PersonAuthor = "person"
+// Values of Turn.Author.
+const (
+	PersonAuthor = "person"
+	AgentAuthor  = "agent"
+)
 
 const (
 	lessonsShown = 12
@@ -142,7 +145,7 @@ func (s *Store) lessonText(project, owner string) (string, error) {
 // learn records the corrections of a turn. It drops any that the prompt does not contain.
 func learn(tx *sql.Tx, job *Job, found []Correction, offered []int64) error {
 	t := job.Turn
-	if t.OneOff || t.Project == "" {
+	if t.OneOff || t.Author == AgentAuthor || t.Project == "" {
 		return nil
 	}
 	for _, c := range found {

@@ -32,7 +32,8 @@ type Turn struct {
 	// OneOff is set by a tool that starts a session on its own, such as a test or a scheduled job,
 	// so its summary stays out of what a new session is shown.
 	OneOff bool `json:"oneoff,omitempty"`
-	// Author is "person" when the harness says a person typed the prompt, and empty when it cannot tell.
+	// Author is "person" when the harness says a person typed the prompt, "agent" when it says
+	// another agent sent it, and empty when it cannot tell.
 	Author string `json:"author,omitempty"`
 }
 

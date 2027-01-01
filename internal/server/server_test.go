@@ -529,6 +529,7 @@ func TestLessonNeedsProof(t *testing.T) {
 		{"invented quote", "never push to main", typed, true, []string{"s1", "s2"}, ""},
 		{"too short to prove anything", "ask me", typed, true, []string{"s1"}, ""},
 		{"scheduled run", quote, typed + `,"oneoff":true`, true, []string{"s1", "s2"}, ""},
+		{"sent by another agent", quote, `,"author":"agent"`, true, []string{"s1", "s2"}, ""},
 		{"asked to remember", quote, typed, true, []string{"s1"}, "active"},
 		{"sender unknown", quote, "", true, []string{"s1", "s2", "s3"}, "proposed"},
 	} {

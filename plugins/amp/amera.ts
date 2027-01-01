@@ -20,6 +20,9 @@ const clip = (v: unknown, n: number): string => {
   return s.length > n ? `${s.slice(0, n)}...` : s;
 };
 
+// Amp ends a message from another thread with this line. No event field says who sent a message.
+const FROM_THREAD = /this message was sent by Amp thread `T-[0-9a-f-]{36}`, not directly by the user/;
+
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
 const slashes = (p: string): string => p.replace(/\\/g, '/');
@@ -187,6 +190,8 @@ export default async function (amp: PluginAPI) {
         session_id: event.thread.id,
         cwd: dir,
         prompt: clip(event.message, 4000),
+        // Tested on the whole message, because the clipped one may have lost the line.
+        ...(FROM_THREAD.test(event.message) ? { author: 'agent' } : {}),
         tool_calls: mine.slice(-80).map(({ call, result }) => ({
           tool: call.tool,
           input: clip(call.input, 400),
