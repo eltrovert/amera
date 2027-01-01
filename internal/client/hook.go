@@ -180,7 +180,8 @@ func limit(t store.Turn) *store.Turn {
 }
 
 type line struct {
-	Type string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Type      string `json:"type"`
 	// Where the prompt of a user row came from. All three together mean a program started the
 	// turn, as `claude -p` does; a person typing gives promptSource "typed".
 	Entrypoint   string `json:"entrypoint"`

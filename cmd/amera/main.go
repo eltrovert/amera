@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,7 +38,7 @@ var version = "dev"
 
 const usage = `usage: amera <command>
 
-client: search, get, store, context, lessons, hook, mcp, flush, version
+client: search, get, store, context, lessons, prompts, hook, mcp, flush, version
 server: serve, token add|revoke|list, hide [--undo] <id>, oneoff <text>, retry-dead, import,
         lesson add|approve|retire|enforce, owner <git owner> <project glob>`
 
@@ -67,6 +68,8 @@ func main() {
 		err = contextText(ctx, args)
 	case "lessons":
 		err = lessons(ctx, args)
+	case "prompts":
+		err = prompts(os.Stdout, args)
 	case "hook":
 		hook(ctx, args)
 	case "mcp":
@@ -208,6 +211,22 @@ const lessonUsage = `usage: amera lesson add [--scope S] [--project P] [--owner 
        amera lesson approve [--scope project|company|everywhere] <id>
        amera lesson retire [--by <id>] <id>
        amera lesson enforce <id> <check>, or "" to show the lesson again`
+
+// prompts prints what a person typed in Claude Code sessions, with secrets removed. It reads
+// the transcripts on this machine and sends nothing, so a model may read its output.
+func prompts(out io.Writer, args []string) error {
+	flags := flag.NewFlagSet("prompts", flag.ExitOnError)
+	home, _ := os.UserHomeDir()
+	root := flags.String("from", filepath.Join(home, ".claude", "projects"), "folder of Claude Code sessions")
+	project := flags.String("project", "", "only sessions of folders with this text in their name")
+	since := flags.String("since", "", "only prompts from this date on, such as 2026-11-01")
+	every := flags.Bool("all", false, "also prompts that a program sent")
+	_ = flags.Parse(args)
+	if *since == "" {
+		return errors.New("usage: amera prompts --since 2026-11-01 [--project P] [--from DIR]")
+	}
+	return client.Prompts(*root, *project, *since, *every, out, os.Stderr)
+}
 
 // lesson runs on the server only, so that no agent with a token can widen or approve a lesson.
 func lesson(st *store.Store, action string, args []string) error {

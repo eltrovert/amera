@@ -135,11 +135,14 @@ The client reads `AMERA_URL` and `AMERA_TOKEN` (or `AMERA_TOKEN_FILE`), and fall
 | `amera store [--project P] [--type T] [--title T] [--replaces ID] <text>` | save a memory; reads stdin when the text is `-` |
 | `amera context [--project P] [--lessons] [query]` | text to inject; without a query, as at session start, it includes lessons |
 | `amera lessons [--all] [--json]` | list lessons |
+| `amera prompts --since DATE [--project P] [--from DIR] [--all]` | print what you typed in Claude Code sessions since that date, one JSON object per line, with secrets removed |
 | `amera hook claude-code`, `codex`, `json` | end-of-turn hooks; read what the tool passes them |
 | `amera mcp` | stdio MCP bridge, for tools that cannot reach a remote server |
 | `amera flush` | send what the offline queue holds |
 
 `project` is the name of the git origin's repository, else the folder name. `owner` is the git origin's owner.
+
+`amera prompts` reads the Claude Code transcripts under `~/.claude/projects` on this machine and sends nothing. It leaves out prompts that a program sent, tool results and subagent prompts unless you pass `--all`. Every secret it can recognise is replaced by `[redacted]` before the text leaves the file, so a model may read the output when you look for corrections in old sessions. It cannot recognise every secret, so read a sample before you hand the output to a model.
 
 When the server cannot be reached, `store` and `hook` save the request under `~/.local/state/amera/queue`, one file each, and exit 0. The next successful command sends them. `search` and `context` give up after 3 seconds. Hooks never fail the tool that called them.
 

@@ -55,6 +55,10 @@ func TestSecrets(t *testing.T) {
 		{"ENCRYPTION_KEY=" + "abc123def456 DB_PASS=" + "plainwords", "ENCRYPTION_KEY=[redacted] DB_PASS=[redacted]"},
 		{"login --password " + "Pa55word! --verbose", "login --password [redacted] --verbose"},
 		{"sshpass -p '" + "Pa55word!' ssh host", "sshpass -p '[redacted]' ssh host"},
+		{"reset my readarr user pass to " + "Medi" + "aPass1", "reset my readarr user pass to [redacted]"},
+		{"use this installer token " + alnum + "12ab", "use this installer token [redacted]"},
+		{"the password is " + "Tr0ub4dor" + " and nothing else", "the password is [redacted] and nothing else"},
+		{"set the api key to '" + "zzzzyyyy12" + "' first", "set the api key to '[redacted]' first"},
 	}
 	for _, c := range cases {
 		got := Text(c.in)
@@ -83,6 +87,12 @@ func TestOrdinaryText(t *testing.T) {
 		"token := os.Getenv(\"AMERA_TOKEN\")",
 		"apiKey: process.env.API_KEY, password: string; Token: cfg.Token,",
 		"the token expired and the secret: rotation is documented",
+		"reset my password to the old one, the token is not set, pass the token to the worker process",
+		"the password is reset, set the key to None, add the token of the request to the log",
+		"jangan lupa ganti password ke yang baru, token untuk installer sudah dikirim",
+		"pass to the renderer, the secret is out, key of the map is the id",
+		"the token expired, add the key for the lock, the secret is out, set password to a new one",
+		"password reset email, token count is 512, API key rotation, pass the test suite",
 		"basic understanding of bearer authentication",
 		"basic configuration/authentication handling",
 		"task-runner-configuration-loader-v2 and disk-usage-report-generator1",
