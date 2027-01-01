@@ -72,6 +72,11 @@ var rules = []rule{
 	r("cli_flag", `(?:--(?:password|token|secret|api-key)[ \t]+|\bsshpass[ \t]+-p[ \t]*)["']?([^\s"'\x60,;&<>\\-][^\s"'\x60,;&<>\\]{5,})`,
 		func(_, s string) bool { return randomLooking(s) && !strings.HasPrefix(s, "id=") }, "--password", "--token", "--secret", "--api-key", "sshpass"),
 
+	// A secret word followed by the value itself, as in "reset the db pass to Tr0ub4dor" or
+	// "use this installer token X...". Only a value with a digit, or one of 16 characters or
+	// more, counts, so "reset my password to the old one" and "the token expired" stay as they are.
+	r("named_value", `(?i)\b(?:password|passwd|passphrase|pwd|secret|token|api[ _-]?key|(?:access|private|auth)[_-]?key|pass|key)(?:[ \t]+(?:to|into|as|is))?[ \t]+["'\x60]?([A-Za-z0-9._~+/=-]+)`,
+		credentialValue, "password", "passwd", "passphrase", "secret", "token", "key", "pass", "credential"),
 	// The value may sit in plain, single, backtick or JSON-escaped quotes, or none.
 	r("key_value", `(?i)`+keyName+`(?:\\?["'\x60])?[ \t]*(?:=>|:=|=|:)[ \t]*`+
 		`(?:\\"([^"\\\n]+)\\"|"((?:[^"\\\n]|\\.)+)"|'([^'\n]+)'|\x60([^\x60\n]+)\x60|([^\s"'\x60,;&<>\\]*[^\s"'\x60,;&<>\\.:)\]}]))`,
@@ -141,6 +146,23 @@ var (
 
 func placeholder(v string) bool {
 	return placeholderWord.MatchString(v) || reference.MatchString(v)
+}
+
+// credentialValue is for a value that follows a secret word with no punctuation, where there is
+// less to go on. A word of plain letters is not one, whatever its case.
+func credentialValue(_, v string) bool {
+	if placeholder(v) || dotted.MatchString(v) || path.MatchString(v) || envName.MatchString(v) {
+		return false
+	}
+	// Counted from the end, because a sentence's full stop may be part of the match.
+	n := 0
+	for range v {
+		n++
+	}
+	if n >= 16 {
+		return true
+	}
+	return strings.ContainsAny(v, "0123456789")
 }
 
 // randomLooking separates a credential from a word or an identifier.
